@@ -23,6 +23,21 @@ jobs:
 
       - run: go test -race ./...
 
+      - name: Benchmarks still run
+        run: go test -run '^$' -bench . -benchtime 1x ./...
+
+      - name: Image builds and drains on SIGTERM
+        run: |
+          docker build -t probed:ci .
+          docker run -d --name probed -e DRAIN=2s -e SHUTDOWN=5s -p 18080:8080 probed:ci
+          for i in $(seq 1 30); do curl -sf localhost:18080/readyz >/dev/null && break; sleep 0.5; done
+          start=$(date +%s)
+          docker stop -t 20 probed
+          took=$(( $(date +%s) - start ))
+          echo "stop took ${took}s"
+          [ "$took" -ge 2 ] || { echo "container left before the drain ended"; exit 1; }
+          [ "$(docker inspect probed --format '{{.State.ExitCode}}')" = 0 ] || exit 1
+
       # The drain is a timing property, and one that holds once on an idle
       # runner is not a property. A shared runner under load is where this
       # would flake if it were going to.
@@ -44,7 +59,8 @@ jobs:
 
       - name: Validate the manifest
         run: |
-          curl -sSLo /usr/local/bin/kubeconform.tar.gz \
+          mkdir -p "$HOME/bin"
+          curl -sSLo /tmp/kubeconform.tar.gz \
             https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
-          tar -xzf /usr/local/bin/kubeconform.tar.gz -C /usr/local/bin kubeconform
-          kubeconform -strict -summary deploy/deployment.yaml
+          tar -xzf /tmp/kubeconform.tar.gz -C "$HOME/bin" kubeconform
+          "$HOME/bin/kubeconform" -strict -summary deploy/deployment.yaml

@@ -124,21 +124,93 @@ work it out:
 
     "terminationGracePeriodSeconds_needed": 30
 
-## What is tested, and what is not
+## Tests
 
-    go test ./...     25 cases, no cluster
+    go test -race ./...     33 tests, 33 passed, 0 skipped, no cluster, no network
 
-No cluster, and that is a real limit rather than a convenience: the timing
-this package is built around is a property of kube-proxy propagation, and
-nothing here measures it. What the tests do cover is the ordering and the
-states, which is the part that is in the code.
+Last run: `go test -race -count=1 -json ./...` on an Apple M1 Max, Go 1.27.
+
+| Package | What it holds |
+|---|---|
+| `internal/lifecycle` | state machine, drain ordering, in-flight finish, a rollout under load, and the manifest tests |
+| `internal/probes` | the three endpoints, caching headers, a slow dependency |
+| `internal/rollsim` | the late-clients simulation below |
+| `cmd/probed` | builds the real binary, sends a real SIGTERM, checks the exit |
 
 `TestNoRequestIsDroppedThroughAWholeRollout` runs eight clients in a loop
 against a real listener, drains the pod underneath them, and requires zero
 failures.
 
+`cmd/probed` tests start the compiled binary as a child process. One sends
+SIGTERM while a 1.5 s request is running and requires: `/readyz` is 503 during
+the drain, `/healthz` is 200, new work is still answered, the binary does not
+exit before the drain ends, the running request completes, the exit code is 0.
+Two more check the startup probe and that `-dependency-down` fails readiness
+and never liveness.
+
 The manifest tests were checked by breaking the manifest three ways and
-confirming three failures.
+confirming three failures, and CI repeats that on every push.
+
+## Does the drain actually remove the 502s
+
+The earlier tests prove the order. They do not show what the drain buys,
+because a test client on localhost hears about everything instantly. So
+`internal/rollsim` runs two pods on the real lifecycle code and eight clients
+that each stop using the old pod only at some moment between 0 and `lag` after
+SIGTERM, which is what kube-proxies and ingresses do. Each client sends a new
+connection per request, alternating old and new pod. No cluster is involved.
+
+    go run ./cmd/rolloutsim -lag 1s
+
+    lag=1s clients=8 work=20ms runs=3
+
+    drain          sent   failed   fail % exit after
+    0s             1887      570   30.21%       17ms
+    250ms          1616      322   19.93%      265ms
+    500ms          1454      157   10.80%      508ms
+    1s             1330        0    0.00%     1.007s
+    1.5s           1743        0    0.00%     1.501s
+    2s             2243        0    0.00%         2s
+
+All failures were `connection refused` on the old pod. Drain 0 is what
+`signal.NotifyContext` plus `srv.Shutdown` does. Failure share falls as the drain
+approaches the lag and is zero once the drain covers it. The 1 s lag is an
+assumption of the simulation, not a measurement of any cluster, and 30% is that
+simulation's figure (half of all requests go to the old pod), not a prediction
+for yours.
+
+A second check, outside the simulation: the image run in Docker with
+`DRAIN=3s`, a 2.5 s request in flight, then `docker stop`. The stop took 3.15 s,
+the exit code was 0 and the request returned `worked for 2.5s`.
+
+## Benchmarks
+
+    go test -run '^$' -bench . -benchmem ./internal/...
+
+Apple M1 Max, 10 cores, Go 1.27, `RunParallel` over 10 procs, one run:
+
+| Benchmark | ns/op | allocs/op |
+|---|---|---|
+| `/healthz` handler | 682 | 16 |
+| `/readyz`, no checks | 715 | 16 |
+| `/readyz`, five checks | 825 | 16 |
+| `/startupz` | 521 | 12 |
+| handler wrapped in `Track` | 146 | 3 |
+| the same handler, bare | 1.1 | 1 |
+
+These include building the JSON body. A kubelet probes every few seconds, so
+the cost is irrelevant at probe rates. `Track` adds roughly 145 ns per request
+under ten-way contention on one atomic counter, which is the price of knowing
+how many requests were in flight when a shutdown timed out.
+
+## Docker
+
+    docker build -t probed:local .
+    docker run --rm -p 8080:8080 -e DRAIN=3s probed:local
+    docker compose up -d && docker compose stop     # SIGTERM, then the drain
+
+The image is a static binary on `scratch`, user 10001, matching the manifest's
+security context.
 
 ## Not covered
 

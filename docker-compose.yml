@@ -1,0 +1,14 @@
+# One pod's worth: `docker compose up -d`, then `docker compose stop` sends
+# SIGTERM, and the container takes the drain time to leave.
+services:
+  probed:
+    build: .
+    image: probed:local
+    environment:
+      DRAIN: 5s
+      SHUTDOWN: 20s
+    ports: ["127.0.0.1::8080"]
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
