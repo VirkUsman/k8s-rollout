@@ -1,7 +1,5 @@
 # k8s-rollout
 
-_Built with AI assistance._
-
 Why a rolling deploy returns 502s, and the shutdown sequence that stops it.
 
 Go 1.23, no dependencies outside the standard library.
